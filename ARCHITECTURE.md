@@ -67,7 +67,7 @@ flowchart LR
   SRV -->|Messages API| CL[Claude]
   SRV <-->|MCP over HTTP| GW[Google Workspace MCP\nGmail · Calendar · Drive · Docs]
   SRV <-->|MCP over HTTP| AT[Atlassian Rovo MCP\nJira · Confluence]
-  SRV --- DB[(SQLite: memory, graph,\nFTS5, sqlite-vec)]
+  SRV --- DB[(SQLite: calls + memories\nwrite-through)]
   SRV -->|REST| SMS[Twilio Messaging] --> Phone
 ```
 
@@ -80,7 +80,7 @@ call ─┬─ twilioReader    Twilio WS → (audio → Deepgram) / (dtmf → ta
       ├─ tapHandler      tapCh → answer → SMS                                  (§7)
       └─ onEnd           consolidation pass + summary SMS                      (§8)
 ```
-Shared per-call state is one struct behind a mutex: transcript ring, prefetch cache, linked event, working memory set. The tap path only *reads* it.
+Shared per-call state is one struct behind a mutex: transcript ring, prefetch cache, linked event, working memory set. The tap path only *reads* it. The whole memory corpus is also in RAM (§6.2), so the tap path never touches the database.
 
 ---
 
@@ -104,7 +104,7 @@ Shared per-call state is one struct behind a mutex: transcript ring, prefetch ca
 - **`<Connect><Stream>` (bidirectional) is required.** Only bidirectional streams emit `dtmf` events, and DTMF support there has been GA since Feb 2024. Unidirectional `<Start><Stream>` gets no keypad events.
 - **We never send media back, so the agent stays silent.** The call stays up while the WebSocket is open.
 - **Messages handled:** `start` (callSid, custom params), `media` (base64 μ-law, 8 kHz), `dtmf` (`digit`), `stop`.
-- **Recording:** we already hold the audio, so the server writes raw μ-law to disk itself. No Twilio Recording is needed.
+- **Recording:** we already hold the audio, so the server writes raw μ-law to `calls/{id}/audio.ulaw` and final utterances to `calls/{id}/transcript.jsonl` itself. No Twilio Recording is needed.
 - **Security:**
   - Caller ID can be spoofed, but **answers are only ever texted to your registered number, never spoken into the call.** A spoofer learns nothing. At worst they inject fake transcript.
   - Optional: a 4-digit PIN entered as DTMF at the start.
@@ -138,25 +138,80 @@ Shared per-call state is one struct behind a mutex: transcript ring, prefetch ca
   3. **Soft-delete with validity intervals** instead of hard delete, so "it was X, now it's Y" keeps its history.
   4. Link every memory to **the call, the source utterances and a calendar event** when one is found.
 
-### 6.2 Storage: SQLite in-process (WAL mode)
-In-process storage means no network hop. One user's data easily fits in a single file.
+### 6.2 Storage: two tables, no joins, no reads on the hot path
 
-```
-calls(id, started_at, ended_at, event_id?, summary)
-utterances(id, call_id, speaker, text, t0, t1)                  -- FTS5 index
-memories(id, text, kind, confidence, call_id, event_id?,
-         valid_from, valid_to?, pinned, created_at, updated_at) -- FTS5 + sqlite-vec embedding
-memory_sources(memory_id, utterance_id)                         -- provenance
-memory_ops(id, memory_id, op ADD|UPDATE|DELETE, before, after, call_id, at)  -- audit / undo
-entities(id, kind person|project|org|ticket|doc|place, name, aliases[], ext_ref?)
-edges(src_type, src_id, rel, dst_type, dst_id, weight, call_id?) -- graph-lite: memory↔entity, entity↔entity
-events(id, gcal_id, title, start, end, attendees[], description) -- calendar cache
-prefetch_cache(call_id, key, source, title, snippet, url, score, fetched_at)
+**Principle:** one user's whole memory fits easily in RAM (10k memories × 512-dim embeddings ≈ 20 MB). So:
+- The Go process **loads every memory at startup and keeps it in RAM.**
+- SQLite (in-process, WAL, `synchronous=NORMAL`) is **write-through persistence only**: no reads during a call, so no round trips.
+- **Searching is done in Go**, not by SQL. The data tables are the only tables: no FTS5 or sqlite-vec virtual tables, and no extensions.
+
+```sql
+CREATE TABLE calls (
+  id         TEXT PRIMARY KEY,   -- Twilio CallSid
+  started_at INTEGER NOT NULL,   -- unix seconds
+  doc        TEXT NOT NULL       -- JSON, see below
+);
+
+CREATE TABLE memories (
+  id   INTEGER PRIMARY KEY,
+  text TEXT NOT NULL,            -- the memory itself, e.g. "Dana wants the Acme renewal priced by Friday"
+  emb  BLOB,                     -- float32 embedding; NULL until the async embed lands
+  doc  TEXT NOT NULL             -- JSON, see below
+);
 ```
 
-- `kind`: `fact | preference | commitment | decision | number | person_attr | todo_for_me`.
-- **Retrieval is hybrid:** FTS5 BM25, plus sqlite-vec cosine, plus entity overlap through `edges`.
-- **Embeddings:** Voyage, computed **asynchronously** after a write. The tap path never waits for an embedding. FTS5 and the entity graph cover the gap until it arrives.
+**`calls.doc`** holds everything about one call:
+```json
+{
+  "ended_at": 1765700000,
+  "event": {"gcal_id": "…", "title": "Acme sync", "start": 0, "end": 0,
+            "attendees": ["Dana Lee <dana@acme.com>"], "score": 0.92},
+  "speakers": {"0": "me", "1": "Dana Lee"},
+  "taps": [{"t": 312.4, "key": "1", "intent": "recall", "sms": "…", "ms": {"model": 1430, "sms": 260}}],
+  "bookmarks": [845.1],
+  "summary": "…"
+}
+```
+
+**`memories.doc`** holds the metadata, provenance and history of one memory:
+```json
+{
+  "kind": "commitment",
+  "conf": 0.9,
+  "entities": ["Dana Lee", "Acme", "renewal"],
+  "call_id": "CA…", "event_id": "gcal…",
+  "src": [["CA…", 41], ["CA…", 42]],
+  "valid_from": 1765699000, "valid_to": null,
+  "pinned": false,
+  "history": [{"op": "UPDATE", "at": 1765699500, "call_id": "CA…", "before": "…by Thursday"}]
+}
+```
+
+Seven tables became two:
+
+| Was | Now |
+|---|---|
+| `utterances` table | Append-only file `calls/{id}/transcript.jsonl` next to `audio.ulaw`. Memories point to lines with `[call_id, line_no]` in `src`. |
+| `memory_sources`, `memory_ops` | Inline in `memories.doc` (`src`, `history`). An UPDATE appends to `history`; a DELETE sets `valid_to`. |
+| `entities`, `edges` | **Entities are memories** of kind `person`, `project`, `org` or `ticket`, with `aliases` in `doc`. Links are the `doc.entities` name arrays. The graph is built in RAM at startup by indexing those arrays. |
+| `events` cache | A snapshot of the linked event in `calls.doc.event`. Live calendar data comes from the connector. |
+| `prefetch_cache` | Per-call RAM only. Never persisted. |
+| OAuth tokens | Encrypted `secrets.json` on disk, outside the DB. |
+
+**Retrieval, all in Go over the in-RAM slice** (milliseconds at this size):
+
+`score = 0.45 × cosine(emb) + 0.35 × keyword(BM25-lite over text) + 0.20 × entity overlap`
+
+- Only memories that are still valid count (`valid_to` is null).
+- A memory with no embedding yet is scored on keyword and entity only, so the tap path never waits for an embed.
+- **Embeddings:** Voyage, computed asynchronously after each write.
+- `kind`: `fact | preference | commitment | decision | number | person_attr | todo_for_me | person | project | org | ticket`.
+
+**Writes:** one transaction per tick. It upserts the changed `memories` rows and rewrites one `calls.doc`; the transcript file is appended separately.
+- Go owns the full JSON for each row and writes whole docs. There's no `json_set` and no read-modify-write in SQL.
+- Indexes: primary keys only.
+
+**When to grow:** if memories pass ~100k, add an FTS5 index and sqlite-vec over `memories` as indexes, not new data tables. The schema stays the same.
 
 ### 6.3 The live loop (every N = 10 s, skipped when there's no new final speech)
 
@@ -168,11 +223,11 @@ prefetch_cache(call_id, key, source, title, snippet, url, score, fetched_at)
        prefetch[{source, query, why}],     ← feeds §6.5
        topic, event_hints[] }
 3. in parallel:
-     a. PREFETCH  run prefetch[] against connectors (timeout 1.5 s each)  → prefetch_cache
-     b. CANDIDATES for each fact: top-5 similar memories (hybrid retrieval, < 10 ms)
+     a. PREFETCH  run prefetch[] against connectors (timeout 1.5 s each)  → per-call RAM cache
+     b. CANDIDATES for each fact: top-5 similar memories (hybrid retrieval in RAM, a few ms)
 4. RECONCILE (Claude call, structured output):
      ops[{op: ADD|UPDATE|DELETE|NOOP, memory_id?, text, kind, confidence}]
-5. apply ops in one transaction → memory_ops log → async embed
+5. apply ops in RAM → one write transaction (upsert memories with `history` appended in `doc`) → async embed
 ```
 
 This costs two model calls per tick, and **both run off the tap path**. Ticks don't overlap: if one runs long, the next tick takes the combined window.
@@ -228,7 +283,7 @@ Default: **any key infers what you want.** Certain keys bias the guess:
 ```
 dtmf(d) ─► snapshot (lock-free copy, <20 ms):
              last 60 s transcript incl. interim, linked event,
-             top-K prefetch_cache, top-K memories for current entities
+             top-K prefetch cache, top-K memories for current entities
         ─► ONE Claude call, structured output:
              { intent, sms_text (≤ 300 chars), url?, confidence, needs_lookup? }
         ─► if needs_lookup && elapsed < 2.5 s:
@@ -238,7 +293,7 @@ dtmf(d) ─► snapshot (lock-free copy, <20 ms):
 
 - **No agent loop on the hot path.** Each tool round trip through the model adds ~1–2 s, so the model gets prefetched context and answers in one shot. When it can't answer confidently, it says what it *would* look up, and **our code**, not a tool loop, runs that one query.
 - **Debounce:** pressing a key twice within 1.5 s cancels the first request.
-- Every tap, answer and latency breakdown is logged to the `taps` table for tuning.
+- Every tap, answer and latency breakdown is appended to `calls.doc.taps` for tuning.
 
 ---
 
@@ -259,7 +314,7 @@ type Connector interface {
 - **Native adapter escape hatch:** if a hot source measures too slow through MCP (§9), write a small native REST adapter behind the same interface, e.g. Calendar `events.list` or Jira `GET /issue/{key}`.
 - **Keeping fresh without polling** (later): Gmail `users.watch` → Pub/Sub, and Calendar push channels.
 - **Billing note:** Google begins usage-tier billing for the Gmail, Calendar and Drive APIs and its MCP servers on Apr 1, 2027.
-- **Auth:** a one-time OAuth flow at `/connect/{provider}`. Tokens are encrypted at rest in SQLite.
+- **Auth:** a one-time OAuth flow at `/connect/{provider}`. Tokens are kept in an encrypted `secrets.json`, not in the database.
 
 ---
 
@@ -288,7 +343,7 @@ type Connector interface {
 On `stop`, or the Twilio status callback:
 1. A final extract and reconcile over the whole transcript at higher effort.
 2. A summary: who, what was decided, numbers mentioned, what I owe and what's owed to me, plus bookmarks (`0`) and pins (`5`).
-3. Send it by SMS with a link to the full page. Store it on `calls.summary`.
+3. Send it by SMS with a link to the full page. Store it in `calls.doc.summary`.
 
 No outbound actions: no emails sent, no tickets created.
 
@@ -302,7 +357,7 @@ No outbound actions: no emails sent, no tickets created.
    - Compare SMS vs WhatsApp delivery time.
 3. Transcript ring, then the tap path with only the transcript as context.
 4. Warm-up prefetch: Calendar link plus Gmail and Jira for the attendees.
-5. The live memory loop: extract, reconcile, SQLite and FTS5.
+5. The live memory loop: extract, reconcile, the in-RAM index and the two-table store.
 6. Fast spotter and semantic prefetch. Embeddings last.
 7. End-of-call summary.
 
