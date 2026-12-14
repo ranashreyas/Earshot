@@ -1,0 +1,22 @@
+# secrets
+.env
+.env.*
+!.env.example
+secrets.json
+
+# runtime data: SQLite DB, transcripts, call audio
+data/
+*.db
+*.db-wal
+*.db-shm
+*.ulaw
+*.log
+
+# build output
+/earshot
+/sim
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/

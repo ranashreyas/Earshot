@@ -1,0 +1,19 @@
+# A short vendor negotiation. Speaker 0 is me, speaker 1 is Dana from Acme.
+0: Hey Dana, thanks for making time. Good to finally meet in person.
+1: Of course. So I know you wanted to talk about the renewal for next year.
+sleep 2
+1: Our list price for the enterprise tier went up, it's now forty two dollars per seat per month.
+0: Okay. Last year we were at thirty six, and we're planning to grow from 180 seats to about 250.
+1: With 250 seats I can probably get you to thirty nine, and I'd throw in the SSO add-on for free.
+sleep 2
+0: That's helpful. We also had that outage in September, the one tracked in OPS-412. Any credit for that?
+1: Let me check with my manager, I'll send you an answer by Friday.
+sleep 12
+tap 2
+sleep 6
+0: One more thing, remember that our procurement deadline is December 20th.
+tap 5
+sleep 14
+tap 1
+sleep 8
+hangup
